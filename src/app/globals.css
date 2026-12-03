@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f4f7fb;
+  --card: #ffffff;
+  --text: #142033;
+  --muted: #5f6f85;
+  --line: #dbe4ee;
+  --primary: #0b5fff;
+  --danger: #c62828;
+  --warn: #b45309;
+  --ok: #1b7f3a;
+}
+body { background: var(--bg); color: var(--text); font-family: Arial, Helvetica, sans-serif; }
+* { box-sizing: border-box; }
+a { color: var(--primary); }
+input, select, textarea { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: white; }
+button { cursor: pointer; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+.btn { background: var(--primary); color: white; border: none; padding: 8px 12px; border-radius: 8px; font-weight: 600; }
+.btn.secondary { background: #e8eef7; color: var(--text); }
+.btn.danger { background: var(--danger); }
+.badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; background:#e8eef7; }
+table { width:100%; border-collapse: collapse; }
+th, td { padding: 8px; border-bottom: 1px solid var(--line); text-align:left; vertical-align: top; }
+th { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }

@@ -1,0 +1,244 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+enum Role {
+  ADMIN
+  CONTRACTOR
+  L1_OFFICER
+  L2_OFFICER
+  L3_OFFICER
+}
+
+enum GrievanceCategory {
+  PAYMENT_DELAY
+  RFI_INSPECTION_DELAY
+  DRAWING_APPROVAL_DELAY
+  LAND_SITE_HINDRANCE
+  UTILITY_SHIFTING
+  EXTENSION_OF_TIME
+  OTHER
+}
+
+enum GrievanceStatus {
+  SUBMITTED
+  ACKNOWLEDGED
+  UNDER_REVIEW
+  AWAITING_CONTRACTOR
+  RESOLVED
+  CLOSED
+  REOPENED
+  BREACHED
+}
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         Role
+  companyId    String?
+  company      Company? @relation(fields: [companyId], references: [id])
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  raisedGrievances Grievance[] @relation("RaisedBy")
+  assignedL1       Grievance[] @relation("AssignedL1")
+  assignedL2       Grievance[] @relation("AssignedL2")
+  assignedL3       Grievance[] @relation("AssignedL3")
+  currentAssigned  Grievance[] @relation("CurrentAssignee")
+  notes            GrievanceNote[]
+  attachments      GrievanceAttachment[]
+  auditLogs        AuditLog[]  @relation("Actor")
+  notifications    Notification[]
+  routingL1        RoutingRule[] @relation("RoutingL1")
+  routingL2        RoutingRule[] @relation("RoutingL2")
+  routingL3        RoutingRule[] @relation("RoutingL3")
+}
+
+model Company {
+  id         String      @id @default(cuid())
+  name       String      @unique
+  createdAt  DateTime    @default(now())
+  users      User[]
+  grievances Grievance[]
+}
+
+model Package {
+  id           String        @id @default(cuid())
+  name         String
+  code         String        @unique
+  createdAt    DateTime      @default(now())
+  grievances   Grievance[]
+  routingRules RoutingRule[]
+}
+
+model RoutingRule {
+  id          String            @id @default(cuid())
+  packageId   String
+  package     Package           @relation(fields: [packageId], references: [id])
+  category    GrievanceCategory
+  l1OfficerId String
+  l2OfficerId String
+  l3OfficerId String
+  l1Officer   User              @relation("RoutingL1", fields: [l1OfficerId], references: [id])
+  l2Officer   User              @relation("RoutingL2", fields: [l2OfficerId], references: [id])
+  l3Officer   User              @relation("RoutingL3", fields: [l3OfficerId], references: [id])
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  @@unique([packageId, category])
+}
+
+model Holiday {
+  id        String   @id @default(cuid())
+  date      DateTime
+  name      String
+  createdAt DateTime @default(now())
+
+  @@unique([date])
+}
+
+model Grievance {
+  id                String            @id @default(cuid())
+  grievanceNumber   String            @unique
+  companyId         String
+  company           Company           @relation(fields: [companyId], references: [id])
+  raisedById        String
+  raisedBy          User              @relation("RaisedBy", fields: [raisedById], references: [id])
+  packageId         String
+  package           Package           @relation(fields: [packageId], references: [id])
+  category          GrievanceCategory
+  subject           String
+  description       String
+  amountInvolved    Decimal?
+  relatedReference  String?
+  status            GrievanceStatus   @default(SUBMITTED)
+  currentLevel      Int               @default(1) // 1,2,3,4=breached
+  assignedL1Id      String?
+  assignedL2Id      String?
+  assignedL3Id      String?
+  currentAssigneeId String?
+  assignedL1        User?             @relation("AssignedL1", fields: [assignedL1Id], references: [id])
+  assignedL2        User?             @relation("AssignedL2", fields: [assignedL2Id], references: [id])
+  assignedL3        User?             @relation("AssignedL3", fields: [assignedL3Id], references: [id])
+  currentAssignee   User?             @relation("CurrentAssignee", fields: [currentAssigneeId], references: [id])
+
+  submittedAt       DateTime
+  acknowledgedAt    DateTime?
+  ackDeadline       DateTime?
+  ackBreached       Boolean           @default(false)
+  originalDeadline  DateTime
+  currentDeadline   DateTime
+  pauseStartedAt    DateTime?
+  totalPausedWorkingDays Int        @default(0)
+  resolvedAt        DateTime?
+  resolutionText    String?
+  autoCloseAt       DateTime?
+  closedAt          DateTime?
+  reopenedAt        DateTime?
+  reopenCount       Int               @default(0)
+  linkedToId        String?
+  linkedTo          Grievance?        @relation("GrievanceLink", fields: [linkedToId], references: [id])
+  linkedFrom        Grievance[]       @relation("GrievanceLink")
+  breachedAt        DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  attachments       GrievanceAttachment[]
+  notes             GrievanceNote[]
+  auditLogs         AuditLog[]
+  notifications     Notification[]
+  escalationLogs    EscalationLog[]
+}
+
+model GrievanceAttachment {
+  id          String    @id @default(cuid())
+  grievanceId String
+  grievance   Grievance @relation(fields: [grievanceId], references: [id])
+  uploadedById String
+  uploadedBy  User      @relation(fields: [uploadedById], references: [id])
+  filename    String
+  storagePath String
+  mimeType    String
+  size        Int
+  isInternal  Boolean   @default(false)
+  noteId      String?
+  note        GrievanceNote? @relation(fields: [noteId], references: [id])
+  createdAt   DateTime  @default(now())
+}
+
+model GrievanceNote {
+  id          String    @id @default(cuid())
+  grievanceId String
+  grievance   Grievance @relation(fields: [grievanceId], references: [id])
+  authorId    String
+  author      User      @relation(fields: [authorId], references: [id])
+  content     String
+  isInternal  Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+  attachments GrievanceAttachment[]
+}
+
+model AuditLog {
+  id          String    @id @default(cuid())
+  grievanceId String?
+  grievance   Grievance? @relation(fields: [grievanceId], references: [id])
+  actorId     String?
+  actor       User?     @relation("Actor", fields: [actorId], references: [id])
+  action      String
+  entityType  String
+  entityId    String
+  oldValue    String?
+  newValue    String?
+  createdAt   DateTime  @default(now())
+}
+
+model Notification {
+  id          String              @id @default(cuid())
+  userId      String
+  user        User                @relation(fields: [userId], references: [id])
+  grievanceId String?
+  grievance   Grievance?          @relation(fields: [grievanceId], references: [id])
+  type        String
+  channel     NotificationChannel
+  subject     String
+  body        String
+  status      NotificationStatus  @default(PENDING)
+  readAt      DateTime?
+  createdAt   DateTime            @default(now())
+}
+
+model EscalationLog {
+  id          String    @id @default(cuid())
+  grievanceId String
+  grievance   Grievance @relation(fields: [grievanceId], references: [id])
+  fromLevel   Int
+  toLevel     Int
+  reason      String
+  createdAt   DateTime  @default(now())
+
+  @@unique([grievanceId, fromLevel])
+}
+
+model SystemSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
