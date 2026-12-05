@@ -26,7 +26,10 @@ function unsign(signed: string): string | null {
   const value = signed.slice(0, idx);
   const sig = signed.slice(idx + 1);
   const expected = crypto.createHmac("sha256", SECRET).update(value).digest("hex");
-  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
   return value;
 }
 

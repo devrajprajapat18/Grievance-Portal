@@ -65,7 +65,9 @@ export function normalizeSubmissionTime(date: Date, holidays: HolidayLike[] | Se
   const ist = toIST(date);
   const hour = ist.getHours();
   const minute = ist.getMinutes();
-  const after1800 = hour > 18 || (hour === 18 && minute > 0);
+  const second = ist.getSeconds();
+  const ms = ist.getMilliseconds();
+  const after1800 = hour > 18 || (hour === 18 && (minute > 0 || second > 0 || ms > 0));
   if (after1800) {
     return startOfNextWorkingDay(date, keys);
   }
@@ -152,5 +154,19 @@ export function formatIST(date: Date, fmt?: string): string {
   const hh = String(ist.getHours()).padStart(2, "0");
   const mm = String(ist.getMinutes()).padStart(2, "0");
   if (fmt === "date") return `${y}-${m}-${d}`;
+  if (fmt === "input") return `${y}-${m}-${d}T${hh}:${mm}`;
   return `${y}-${m}-${d} ${hh}:${mm} IST`;
+}
+
+export function parseISTWallTime(input: string): Date {
+  // Accepts "YYYY-MM-DDTHH:mm" (or with seconds) as IST wall clock time and converts to UTC Date
+  if (/([zZ]|[+-]\d{2}:\d{2})$/.test(input)) {
+    const d = new Date(input);
+    if (Number.isNaN(d.getTime())) throw new Error("INVALID_DATE");
+    return d;
+  }
+  const normalized = input.length === 16 ? `${input}:00` : input;
+  const d = fromZonedTime(normalized, IST_ZONE);
+  if (Number.isNaN(d.getTime())) throw new Error("INVALID_DATE");
+  return d;
 }

@@ -7,10 +7,15 @@ import {
   normalizeSubmissionTime,
   countWorkingDays,
   normalizeHolidayKeys,
-  isWorkingDay,
-  setISTTime,
+  formatIST,
 } from "./working-days";
-import { GrievanceStatus, GrievanceCategory, Role } from "@/generated/prisma/client";
+import {
+  GrievanceStatus,
+  GrievanceCategory,
+  NotificationChannel,
+  NotificationStatus,
+  Role,
+} from "@/generated/prisma/client";
 
 export const SLA = {
   L1_ACK_DAYS: 2,
@@ -32,13 +37,12 @@ export async function getHolidays() {
 }
 
 function nextGrievanceNumber(seq: number, now: Date) {
-  const y = now.getUTCFullYear();
+  const y = formatIST(now, "date").slice(0, 4);
   return `GRV-${y}-${String(seq).padStart(5, "0")}`;
 }
 
 async function generateGrievanceNumber(now: Date) {
-  // simple unique number based on count; retry on collision
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 10; i++) {
     const count = await prisma.grievance.count();
     const num = nextGrievanceNumber(count + 1 + i, now);
     const exists = await prisma.grievance.findUnique({ where: { grievanceNumber: num } });
@@ -77,10 +81,10 @@ export async function findPotentialDuplicate(params: {
       companyId: params.companyId,
       packageId: params.packageId,
       category: params.category,
-      createdAt: { gte: since },
+      submittedAt: { gte: since },
       status: { notIn: [GrievanceStatus.CLOSED] },
     },
-    orderBy: { createdAt: "desc" },
+    orderBy: { submittedAt: "desc" },
     take: 20,
   });
   return candidates.find((c) => subjectSimilar(c.subject, params.subject)) ?? null;
@@ -98,6 +102,9 @@ export async function createGrievance(params: {
   linkedToId?: string | null;
   confirmDuplicate?: boolean;
 }) {
+  if (!params.packageId || !params.category || !params.subject?.trim() || !params.description?.trim()) {
+    throw new Error("MISSING_REQUIRED_FIELDS");
+  }
   const now = await getNow();
   const holidayKeys = await getHolidayKeys();
 
@@ -110,6 +117,14 @@ export async function createGrievance(params: {
   });
   if (dup && !params.confirmDuplicate && params.linkedToId !== dup.id) {
     return { duplicate: dup };
+  }
+
+  let validatedLinkId: string | null = null;
+  const targetLinkId = params.linkedToId ?? (dup && params.confirmDuplicate ? dup.id : null);
+  if (targetLinkId) {
+    const target = await prisma.grievance.findUnique({ where: { id: targetLinkId }, select: { id: true, companyId: true } });
+    if (!target || target.companyId !== params.companyId) throw new Error("INVALID_LINK_TARGET");
+    validatedLinkId = target.id;
   }
 
   const routing = await prisma.routingRule.findUnique({
@@ -129,10 +144,10 @@ export async function createGrievance(params: {
       raisedById: params.actorId,
       packageId: params.packageId,
       category: params.category,
-      subject: params.subject,
-      description: params.description,
+      subject: params.subject.trim(),
+      description: params.description.trim(),
       amountInvolved: params.amountInvolved ?? null,
-      relatedReference: params.relatedReference ?? null,
+      relatedReference: params.relatedReference?.trim() || null,
       status: GrievanceStatus.SUBMITTED,
       currentLevel: 1,
       assignedL1Id: routing.l1OfficerId,
@@ -143,7 +158,8 @@ export async function createGrievance(params: {
       ackDeadline,
       originalDeadline: resolveDeadline,
       currentDeadline: resolveDeadline,
-      linkedToId: params.linkedToId ?? (dup && params.confirmDuplicate ? dup.id : null),
+      linkedToId: validatedLinkId,
+      createdAt: now,
     },
   });
 
@@ -161,14 +177,17 @@ export async function createGrievance(params: {
     grievanceId: grievance.id,
     type: "GRIEVANCE_SUBMITTED",
     subject: `Grievance ${grievance.grievanceNumber} submitted`,
-    body: `Grievance "${grievance.subject}" was submitted and assigned to Level 1.`,
+    body: `Grievance "${grievance.subject}" was submitted and assigned to Level 1. Ack deadline: ${formatIST(ackDeadline)}. Resolution deadline: ${formatIST(resolveDeadline)}.`,
   });
 
   return { grievance };
 }
 
-
-async function notifyStatusChange(grievance: { id: string; grievanceNumber: string; subject: string; currentAssigneeId: string | null; raisedById: string }, type: string, body: string) {
+async function notifyStatusChange(
+  grievance: { id: string; grievanceNumber: string; subject: string; currentAssigneeId: string | null; raisedById: string },
+  type: string,
+  body: string
+) {
   const userIds = new Set<string>();
   if (grievance.currentAssigneeId) userIds.add(grievance.currentAssigneeId);
   userIds.add(grievance.raisedById);
@@ -192,20 +211,40 @@ export async function acknowledgeGrievance(grievanceId: string, actorId: string)
     where: { id: grievanceId },
     data: { status: GrievanceStatus.ACKNOWLEDGED, acknowledgedAt: now },
   });
-  await logAudit({ grievanceId, actorId, action: "ACKNOWLEDGED", entityType: "Grievance", entityId: grievanceId, oldValue: old, newValue: { status: updated.status, acknowledgedAt: now } });
+  await logAudit({
+    grievanceId,
+    actorId,
+    action: "ACKNOWLEDGED",
+    entityType: "Grievance",
+    entityId: grievanceId,
+    oldValue: old,
+    newValue: { status: updated.status, acknowledgedAt: now },
+  });
   await notifyStatusChange(updated, "ACKNOWLEDGED", `Grievance "${g.subject}" was acknowledged.`);
   return updated;
 }
 
 export async function markUnderReview(grievanceId: string, actorId: string) {
-  const now = await getNow();
   const g = await prisma.grievance.findUnique({ where: { id: grievanceId } });
   if (!g) throw new Error("NOT_FOUND");
   if (g.currentAssigneeId !== actorId) throw new Error("FORBIDDEN");
-  if (![GrievanceStatus.ACKNOWLEDGED, GrievanceStatus.REOPENED].includes(g.status as any)) throw new Error("INVALID_STATUS");
+  if (g.status !== GrievanceStatus.ACKNOWLEDGED && g.status !== GrievanceStatus.REOPENED) {
+    throw new Error("INVALID_STATUS");
+  }
   const old = { status: g.status };
-  const updated = await prisma.grievance.update({ where: { id: grievanceId }, data: { status: GrievanceStatus.UNDER_REVIEW } });
-  await logAudit({ grievanceId, actorId, action: "UNDER_REVIEW", entityType: "Grievance", entityId: grievanceId, oldValue: old, newValue: { status: updated.status } });
+  const updated = await prisma.grievance.update({
+    where: { id: grievanceId },
+    data: { status: GrievanceStatus.UNDER_REVIEW },
+  });
+  await logAudit({
+    grievanceId,
+    actorId,
+    action: "UNDER_REVIEW",
+    entityType: "Grievance",
+    entityId: grievanceId,
+    oldValue: old,
+    newValue: { status: updated.status },
+  });
   await notifyStatusChange(updated, "UNDER_REVIEW", `Grievance "${g.subject}" is under review.`);
   return updated;
 }
@@ -215,15 +254,31 @@ export async function requestContractorInfo(grievanceId: string, actorId: string
   const g = await prisma.grievance.findUnique({ where: { id: grievanceId } });
   if (!g) throw new Error("NOT_FOUND");
   if (g.currentAssigneeId !== actorId) throw new Error("FORBIDDEN");
-  if (![GrievanceStatus.ACKNOWLEDGED, GrievanceStatus.UNDER_REVIEW, GrievanceStatus.REOPENED].includes(g.status as any)) throw new Error("INVALID_STATUS");
+  if (
+    g.status !== GrievanceStatus.ACKNOWLEDGED &&
+    g.status !== GrievanceStatus.UNDER_REVIEW &&
+    g.status !== GrievanceStatus.REOPENED
+  ) {
+    throw new Error("INVALID_STATUS");
+  }
   if (g.pauseStartedAt) throw new Error("ALREADY_PAUSED");
   const old = { status: g.status, pauseStartedAt: g.pauseStartedAt };
   const updated = await prisma.grievance.update({
     where: { id: grievanceId },
     data: { status: GrievanceStatus.AWAITING_CONTRACTOR, pauseStartedAt: now },
   });
-  await prisma.grievanceNote.create({ data: { grievanceId, authorId: actorId, content: `Information requested: ${message}`, isInternal: false, createdAt: now } });
-  await logAudit({ grievanceId, actorId, action: "AWAITING_CONTRACTOR", entityType: "Grievance", entityId: grievanceId, oldValue: old, newValue: { status: updated.status, pauseStartedAt: now } });
+  await prisma.grievanceNote.create({
+    data: { grievanceId, authorId: actorId, content: `Information requested: ${message}`, isInternal: false, createdAt: now },
+  });
+  await logAudit({
+    grievanceId,
+    actorId,
+    action: "AWAITING_CONTRACTOR",
+    entityType: "Grievance",
+    entityId: grievanceId,
+    oldValue: old,
+    newValue: { status: updated.status, pauseStartedAt: now },
+  });
   await notifyStatusChange(updated, "AWAITING_CONTRACTOR", `Information requested on grievance "${g.subject}". Clock paused.`);
   return updated;
 }
@@ -237,8 +292,16 @@ export async function contractorReply(grievanceId: string, actorId: string, mess
   const holidayKeys = await getHolidayKeys();
   const pausedDays = countWorkingDays(g.pauseStartedAt, now, holidayKeys);
   const newDeadline = pausedDays > 0 ? addWorkingDays(g.currentDeadline, pausedDays, holidayKeys) : g.currentDeadline;
-  const newAckDeadline = g.ackDeadline && !g.acknowledgedAt && pausedDays > 0 ? addWorkingDays(g.ackDeadline, pausedDays, holidayKeys) : g.ackDeadline;
-  const old = { status: g.status, currentDeadline: g.currentDeadline, pauseStartedAt: g.pauseStartedAt, totalPausedWorkingDays: g.totalPausedWorkingDays };
+  const newAckDeadline =
+    g.ackDeadline && !g.acknowledgedAt && pausedDays > 0
+      ? addWorkingDays(g.ackDeadline, pausedDays, holidayKeys)
+      : g.ackDeadline;
+  const old = {
+    status: g.status,
+    currentDeadline: g.currentDeadline,
+    pauseStartedAt: g.pauseStartedAt,
+    totalPausedWorkingDays: g.totalPausedWorkingDays,
+  };
   const updated = await prisma.grievance.update({
     where: { id: grievanceId },
     data: {
@@ -249,9 +312,23 @@ export async function contractorReply(grievanceId: string, actorId: string, mess
       ackDeadline: newAckDeadline,
     },
   });
-  await prisma.grievanceNote.create({ data: { grievanceId, authorId: actorId, content: message, isInternal: false, createdAt: now } });
-  await logAudit({ grievanceId, actorId, action: "CONTRACTOR_REPLIED", entityType: "Grievance", entityId: grievanceId, oldValue: old, newValue: { status: updated.status, currentDeadline: newDeadline, pausedDays } });
-  await notifyStatusChange(updated, "CONTRACTOR_REPLIED", `Contractor replied on "${g.subject}". Deadline moved by ${pausedDays} working day(s).`);
+  await prisma.grievanceNote.create({
+    data: { grievanceId, authorId: actorId, content: message, isInternal: false, createdAt: now },
+  });
+  await logAudit({
+    grievanceId,
+    actorId,
+    action: "CONTRACTOR_REPLIED",
+    entityType: "Grievance",
+    entityId: grievanceId,
+    oldValue: old,
+    newValue: { status: updated.status, currentDeadline: newDeadline, pausedDays },
+  });
+  await notifyStatusChange(
+    updated,
+    "CONTRACTOR_REPLIED",
+    `Contractor replied on "${g.subject}". Deadline moved by ${pausedDays} working day(s) to ${formatIST(newDeadline)}.`
+  );
   return updated;
 }
 
@@ -260,7 +337,13 @@ export async function resolveGrievance(grievanceId: string, actorId: string, res
   const g = await prisma.grievance.findUnique({ where: { id: grievanceId } });
   if (!g) throw new Error("NOT_FOUND");
   if (g.currentAssigneeId !== actorId) throw new Error("FORBIDDEN");
-  if (![GrievanceStatus.ACKNOWLEDGED, GrievanceStatus.UNDER_REVIEW, GrievanceStatus.REOPENED].includes(g.status as any)) throw new Error("INVALID_STATUS");
+  if (
+    g.status !== GrievanceStatus.ACKNOWLEDGED &&
+    g.status !== GrievanceStatus.UNDER_REVIEW &&
+    g.status !== GrievanceStatus.REOPENED
+  ) {
+    throw new Error("INVALID_STATUS");
+  }
   const holidayKeys = await getHolidayKeys();
   const autoCloseAt = addWorkingDays(now, SLA.AUTO_CLOSE_DAYS, holidayKeys);
   const old = { status: g.status };
@@ -268,20 +351,57 @@ export async function resolveGrievance(grievanceId: string, actorId: string, res
     where: { id: grievanceId },
     data: { status: GrievanceStatus.RESOLVED, resolvedAt: now, resolutionText, autoCloseAt },
   });
-  await logAudit({ grievanceId, actorId, action: "RESOLVED", entityType: "Grievance", entityId: grievanceId, oldValue: old, newValue: { status: updated.status, resolvedAt: now, resolutionText } });
+  await logAudit({
+    grievanceId,
+    actorId,
+    action: "RESOLVED",
+    entityType: "Grievance",
+    entityId: grievanceId,
+    oldValue: old,
+    newValue: { status: updated.status, resolvedAt: now, resolutionText, autoCloseAt },
+  });
   await notifyStatusChange(updated, "RESOLVED", `Grievance "${g.subject}" resolved: ${resolutionText}`);
   return updated;
 }
 
-export async function closeGrievance(grievanceId: string, actorId: string, reason = "Contractor accepted") {
+export async function closeGrievance(
+  grievanceId: string,
+  actorId: string,
+  reason = "Contractor accepted",
+  satisfactionRating?: number | null,
+  closureFeedback?: string | null
+) {
   const now = await getNow();
   const g = await prisma.grievance.findUnique({ where: { id: grievanceId } });
   if (!g) throw new Error("NOT_FOUND");
   if (g.raisedById !== actorId) throw new Error("FORBIDDEN");
   if (g.status !== GrievanceStatus.RESOLVED) throw new Error("INVALID_STATUS");
+  const validRating =
+    typeof satisfactionRating === "number" && satisfactionRating >= 1 && satisfactionRating <= 5
+      ? Math.round(satisfactionRating)
+      : null;
   const old = { status: g.status };
-  const updated = await prisma.grievance.update({ where: { id: grievanceId }, data: { status: GrievanceStatus.CLOSED, closedAt: now, autoCloseAt: null } });
-  await logAudit({ grievanceId, actorId, action: "CLOSED", entityType: "Grievance", entityId: grievanceId, oldValue: old, newValue: { status: updated.status, reason } });
+  const updated = await prisma.grievance.update({
+    where: { id: grievanceId },
+    data: { status: GrievanceStatus.CLOSED, closedAt: now, autoCloseAt: null },
+  });
+  if (validRating || closureFeedback) {
+    const parts = [];
+    if (validRating) parts.push(`Satisfaction rating: ${validRating}/5`);
+    if (closureFeedback) parts.push(`Feedback: ${closureFeedback}`);
+    await prisma.grievanceNote.create({
+      data: { grievanceId, authorId: actorId, content: parts.join(" | "), isInternal: false, createdAt: now },
+    });
+  }
+  await logAudit({
+    grievanceId,
+    actorId,
+    action: "CLOSED",
+    entityType: "Grievance",
+    entityId: grievanceId,
+    oldValue: old,
+    newValue: { status: updated.status, reason, satisfactionRating: validRating, closureFeedback: closureFeedback || null },
+  });
   await notifyStatusChange(updated, "CLOSED", `Grievance "${g.subject}" closed: ${reason}`);
   return updated;
 }
@@ -292,19 +412,39 @@ export async function reopenGrievance(grievanceId: string, actorId: string, reas
   if (!g) throw new Error("NOT_FOUND");
   if (g.raisedById !== actorId) throw new Error("FORBIDDEN");
   if (g.status !== GrievanceStatus.RESOLVED) throw new Error("INVALID_STATUS");
-  // within 10 working days of resolution
   const holidayKeys = await getHolidayKeys();
   if (g.resolvedAt) {
     const wd = countWorkingDays(g.resolvedAt, now, holidayKeys);
     if (wd > SLA.REOPEN_WINDOW_DAYS) throw new Error("REOPEN_WINDOW_EXPIRED");
   }
-  const old = { status: g.status, reopenCount: g.reopenCount };
+  const remainingDays = g.resolvedAt ? countWorkingDays(g.resolvedAt, g.currentDeadline, holidayKeys) : 0;
+  const newDeadline =
+    g.currentDeadline <= now || remainingDays > 0
+      ? addWorkingDays(now, Math.max(remainingDays, 2), holidayKeys)
+      : g.currentDeadline;
+  const old = { status: g.status, reopenCount: g.reopenCount, currentDeadline: g.currentDeadline };
   const updated = await prisma.grievance.update({
     where: { id: grievanceId },
-    data: { status: GrievanceStatus.REOPENED, reopenedAt: now, reopenCount: g.reopenCount + 1, autoCloseAt: null },
+    data: {
+      status: GrievanceStatus.REOPENED,
+      reopenedAt: now,
+      reopenCount: g.reopenCount + 1,
+      autoCloseAt: null,
+      currentDeadline: newDeadline,
+    },
   });
-  await prisma.grievanceNote.create({ data: { grievanceId, authorId: actorId, content: `Reopened: ${reason}`, isInternal: false, createdAt: now } });
-  await logAudit({ grievanceId, actorId, action: "REOPENED", entityType: "Grievance", entityId: grievanceId, oldValue: old, newValue: { status: updated.status, reopenCount: updated.reopenCount } });
+  await prisma.grievanceNote.create({
+    data: { grievanceId, authorId: actorId, content: `Reopened: ${reason}`, isInternal: false, createdAt: now },
+  });
+  await logAudit({
+    grievanceId,
+    actorId,
+    action: "REOPENED",
+    entityType: "Grievance",
+    entityId: grievanceId,
+    oldValue: old,
+    newValue: { status: updated.status, reopenCount: updated.reopenCount, currentDeadline: newDeadline },
+  });
   await notifyStatusChange(updated, "REOPENED", `Grievance "${g.subject}" reopened by contractor.`);
   return updated;
 }
@@ -315,20 +455,35 @@ export async function addNote(grievanceId: string, actorId: string, content: str
   if (!g) throw new Error("NOT_FOUND");
   const note = await prisma.grievanceNote.create({
     data: { grievanceId, authorId: actorId, content, isInternal, createdAt: now },
+    include: { author: { select: { id: true, name: true, role: true } } },
   });
-  await logAudit({ grievanceId, actorId, action: isInternal ? "INTERNAL_NOTE_ADDED" : "NOTE_ADDED", entityType: "GrievanceNote", entityId: note.id, newValue: { isInternal } });
+  await logAudit({
+    grievanceId,
+    actorId,
+    action: isInternal ? "INTERNAL_NOTE_ADDED" : "NOTE_ADDED",
+    entityType: "GrievanceNote",
+    entityId: note.id,
+    newValue: { isInternal },
+  });
   return note;
 }
 
-export async function getGrievanceForUser(grievanceId: string, user: { id: string; role: Role; companyId: string | null }) {
+export async function getGrievanceForUser(
+  grievanceId: string,
+  user: { id: string; role: Role; companyId: string | null }
+) {
   const g = await prisma.grievance.findUnique({
     where: { id: grievanceId },
     include: {
-      company: true, package: true, raisedBy: { select: { id: true, name: true, email: true } },
+      company: true,
+      package: true,
+      raisedBy: { select: { id: true, name: true, email: true } },
       assignedL1: { select: { id: true, name: true } },
       assignedL2: { select: { id: true, name: true } },
       assignedL3: { select: { id: true, name: true } },
       currentAssignee: { select: { id: true, name: true } },
+      linkedTo: { select: { id: true, grievanceNumber: true, subject: true, status: true } },
+      linkedFrom: { select: { id: true, grievanceNumber: true, subject: true, status: true } },
       attachments: { include: { uploadedBy: { select: { id: true, name: true } } }, orderBy: { createdAt: "asc" } },
       notes: { include: { author: { select: { id: true, name: true, role: true } } }, orderBy: { createdAt: "asc" } },
       auditLogs: { include: { actor: { select: { id: true, name: true } } }, orderBy: { createdAt: "desc" } },
@@ -338,25 +493,80 @@ export async function getGrievanceForUser(grievanceId: string, user: { id: strin
   if (!g) return null;
   if (user.role === Role.CONTRACTOR) {
     if (g.companyId !== user.companyId) return null;
-    // strip internal notes/attachments
     return {
       ...g,
       notes: g.notes.filter((n) => !n.isInternal),
       attachments: g.attachments.filter((a) => !a.isInternal),
-      auditLogs: g.auditLogs, // audit trail is fine? requirement says record every change - not explicitly hidden, but be careful; better hide internal details
+      auditLogs: g.auditLogs.filter(
+        (a) => a.action !== "INTERNAL_NOTE_ADDED" && a.action !== "INTERNAL_ATTACHMENT_ADDED"
+      ),
     };
   }
   return g;
 }
 
+export async function getGrievanceNotesForUser(
+  grievanceId: string,
+  user: { id: string; role: Role; companyId: string | null }
+) {
+  const g = await prisma.grievance.findUnique({
+    where: { id: grievanceId },
+    select: { id: true, companyId: true },
+  });
+  if (!g) return null;
+  if (user.role === Role.CONTRACTOR && g.companyId !== user.companyId) return null;
+  return prisma.grievanceNote.findMany({
+    where: {
+      grievanceId,
+      ...(user.role === Role.CONTRACTOR ? { isInternal: false } : {}),
+    },
+    include: { author: { select: { id: true, name: true, role: true } } },
+    orderBy: { createdAt: "asc" },
+  });
+}
+
+export async function getGrievanceNoteByIdForUser(
+  grievanceId: string,
+  noteId: string,
+  user: { id: string; role: Role; companyId: string | null }
+) {
+  const note = await prisma.grievanceNote.findUnique({
+    where: { id: noteId },
+    include: {
+      grievance: { select: { id: true, companyId: true } },
+      author: { select: { id: true, name: true, role: true } },
+    },
+  });
+  if (!note || note.grievanceId !== grievanceId) throw new Error("NOT_FOUND");
+  if (user.role === Role.CONTRACTOR) {
+    if (note.grievance.companyId !== user.companyId) throw new Error("NOT_FOUND");
+    if (note.isInternal) throw new Error("FORBIDDEN");
+  }
+  return note;
+}
 
 export async function processEscalations() {
   const now = await getNow();
   const due = await prisma.grievance.findMany({
     where: {
-      status: { in: [GrievanceStatus.SUBMITTED, GrievanceStatus.ACKNOWLEDGED, GrievanceStatus.UNDER_REVIEW, GrievanceStatus.REOPENED] },
-      currentDeadline: { lt: now },
+      status: {
+        in: [
+          GrievanceStatus.SUBMITTED,
+          GrievanceStatus.ACKNOWLEDGED,
+          GrievanceStatus.UNDER_REVIEW,
+          GrievanceStatus.REOPENED,
+        ],
+      },
       pauseStartedAt: null,
+      OR: [
+        { currentDeadline: { lt: now } },
+        {
+          status: GrievanceStatus.SUBMITTED,
+          currentLevel: 1,
+          acknowledgedAt: null,
+          ackDeadline: { lt: now },
+        },
+      ],
     },
     select: { id: true },
   });
@@ -370,83 +580,150 @@ export async function processEscalations() {
 
 async function escalateIfDue(grievanceId: string, now: Date): Promise<boolean> {
   const holidayKeys = await getHolidayKeys();
-  return prisma.$transaction(async (tx) => {
-    const g = await tx.grievance.findUnique({ where: { id: grievanceId } });
-    if (!g) return false;
-    if (g.pauseStartedAt) return false;
-    if (![GrievanceStatus.SUBMITTED, GrievanceStatus.ACKNOWLEDGED, GrievanceStatus.UNDER_REVIEW, GrievanceStatus.REOPENED].includes(g.status as any)) return false;
-    if (g.currentDeadline >= now) return false;
+  return prisma
+    .$transaction(async (tx) => {
+      const g = await tx.grievance.findUnique({ where: { id: grievanceId } });
+      if (!g) return false;
+      if (g.pauseStartedAt) return false;
+      if (
+        g.status !== GrievanceStatus.SUBMITTED &&
+        g.status !== GrievanceStatus.ACKNOWLEDGED &&
+        g.status !== GrievanceStatus.UNDER_REVIEW &&
+        g.status !== GrievanceStatus.REOPENED
+      ) {
+        return false;
+      }
 
-    const fromLevel = g.currentLevel;
-    if (fromLevel >= 4) return false; // already breached
+      const isAckTimeout =
+        g.status === GrievanceStatus.SUBMITTED &&
+        g.currentLevel === 1 &&
+        !g.acknowledgedAt &&
+        g.ackDeadline !== null &&
+        g.ackDeadline < now;
+      const isDeadlineTimeout = g.currentDeadline < now;
+      if (!isAckTimeout && !isDeadlineTimeout) return false;
 
-    // idempotency: unique (grievanceId, fromLevel)
-    const existing = await tx.escalationLog.findUnique({
-      where: { grievanceId_fromLevel: { grievanceId: g.id, fromLevel } },
+      const fromLevel = g.currentLevel;
+      if (fromLevel >= 4) return false;
+
+      const existing = await tx.escalationLog.findUnique({
+        where: { grievanceId_fromLevel: { grievanceId: g.id, fromLevel } },
+      });
+      if (existing) return false;
+
+      const toLevel = fromLevel + 1;
+      const isBreach = toLevel > 3;
+      const newDeadline = !isBreach
+        ? addWorkingDays(now, SLA[`${toLevel === 2 ? "L2" : "L3"}_DAYS` as "L2_DAYS" | "L3_DAYS"], holidayKeys)
+        : g.currentDeadline;
+      const newAssignee = toLevel === 2 ? g.assignedL2Id : toLevel === 3 ? g.assignedL3Id : g.currentAssigneeId;
+      const reason = isBreach
+        ? "Breached after Level 3"
+        : isAckTimeout && !isDeadlineTimeout
+          ? "Acknowledgement SLA (2 working days) missed at Level 1"
+          : `SLA missed at Level ${fromLevel}`;
+
+      await tx.escalationLog.create({
+        data: {
+          grievanceId: g.id,
+          fromLevel,
+          toLevel: isBreach ? 4 : toLevel,
+          reason,
+          createdAt: now,
+        },
+      });
+
+      const old = {
+        status: g.status,
+        currentLevel: g.currentLevel,
+        currentDeadline: g.currentDeadline,
+        currentAssigneeId: g.currentAssigneeId,
+        ackBreached: g.ackBreached,
+      };
+      const data: {
+        currentLevel: number;
+        currentAssigneeId: string | null;
+        ackBreached?: boolean;
+        status?: GrievanceStatus;
+        breachedAt?: Date;
+        currentDeadline?: Date;
+      } = {
+        currentLevel: isBreach ? 4 : toLevel,
+        currentAssigneeId: newAssignee,
+      };
+      if (isAckTimeout) {
+        data.ackBreached = true;
+      }
+      if (isBreach) {
+        data.status = GrievanceStatus.BREACHED;
+        data.breachedAt = now;
+      } else {
+        data.currentDeadline = newDeadline;
+      }
+
+      const updated = await tx.grievance.updateMany({
+        where: { id: g.id, currentLevel: fromLevel, status: g.status, pauseStartedAt: null },
+        data,
+      });
+      if (updated.count === 0) {
+        throw new Error("CONCURRENT_MODIFICATION");
+      }
+
+      await tx.auditLog.create({
+        data: {
+          grievanceId: g.id,
+          actorId: null,
+          action: isBreach ? "BREACHED" : "ESCALATED",
+          entityType: "Grievance",
+          entityId: g.id,
+          oldValue: JSON.stringify(old),
+          newValue: JSON.stringify({ ...data, fromLevel, toLevel: isBreach ? 4 : toLevel, reason }),
+          createdAt: now,
+        },
+      });
+
+      const notifyIds = [g.raisedById, newAssignee, g.assignedL1Id, g.assignedL2Id, g.assignedL3Id].filter(
+        Boolean
+      ) as string[];
+      const uniq = [...new Set(notifyIds)];
+      const subject = isBreach
+        ? `Grievance ${g.grievanceNumber} breached`
+        : `Grievance ${g.grievanceNumber} escalated to Level ${toLevel}`;
+      const body = isBreach
+        ? `Grievance "${g.subject}" breached after Level 3.`
+        : `Grievance "${g.subject}" escalated from Level ${fromLevel} to Level ${toLevel} (${reason}). New deadline: ${formatIST(newDeadline)}.`;
+      const notifRows = uniq.flatMap((uid) => [
+        {
+          userId: uid,
+          grievanceId: g.id,
+          type: isBreach ? "BREACHED" : "ESCALATED",
+          channel: NotificationChannel.IN_APP,
+          subject,
+          body,
+          status: NotificationStatus.PENDING,
+          createdAt: now,
+        },
+        {
+          userId: uid,
+          grievanceId: g.id,
+          type: isBreach ? "BREACHED" : "ESCALATED",
+          channel: NotificationChannel.EMAIL,
+          subject,
+          body,
+          status: NotificationStatus.PENDING,
+          createdAt: now,
+        },
+      ]);
+      if (notifRows.length > 0) {
+        await tx.notification.createMany({ data: notifRows });
+      }
+
+      return true;
+    })
+    .catch((e) => {
+      if (String(e?.code) === "P2002" || e?.message === "CONCURRENT_MODIFICATION") return false;
+      throw e;
     });
-    if (existing) return false;
-
-    const toLevel = fromLevel + 1;
-    const isBreach = toLevel > 3; // after level 3
-    const newDeadline = !isBreach ? addWorkingDays(now, SLA[`${toLevel === 2 ? "L2" : "L3"}_DAYS` as "L2_DAYS" | "L3_DAYS"], holidayKeys) : g.currentDeadline;
-    const newAssignee = toLevel === 2 ? g.assignedL2Id : toLevel === 3 ? g.assignedL3Id : g.currentAssigneeId;
-
-    await tx.escalationLog.create({
-      data: {
-        grievanceId: g.id,
-        fromLevel,
-        toLevel: isBreach ? 4 : toLevel,
-        reason: isBreach ? "Breached after Level 3" : `SLA missed at Level ${fromLevel}`,
-        createdAt: now,
-      },
-    });
-
-    const old = { status: g.status, currentLevel: g.currentLevel, currentDeadline: g.currentDeadline, currentAssigneeId: g.currentAssigneeId };
-    const data: any = {
-      currentLevel: isBreach ? 4 : toLevel,
-      currentAssigneeId: newAssignee,
-    };
-    if (isBreach) {
-      data.status = GrievanceStatus.BREACHED;
-      data.breachedAt = now;
-    } else {
-      data.currentDeadline = newDeadline;
-      // keep status as-is (acknowledged/under_review/reopened) - still active
-    }
-
-    await tx.grievance.update({ where: { id: g.id }, data });
-
-    await tx.auditLog.create({
-      data: {
-        grievanceId: g.id,
-        actorId: null,
-        action: isBreach ? "BREACHED" : "ESCALATED",
-        entityType: "Grievance",
-        entityId: g.id,
-        oldValue: JSON.stringify(old),
-        newValue: JSON.stringify({ ...data, fromLevel, toLevel: isBreach ? 4 : toLevel }),
-        createdAt: now,
-      },
-    });
-
-    // notifications - create in tx is fine for sqlite
-    const notifyIds = [g.raisedById, newAssignee, g.assignedL1Id, g.assignedL2Id, g.assignedL3Id].filter(Boolean) as string[];
-    const uniq = [...new Set(notifyIds)];
-    const subject = isBreach ? `Grievance ${g.grievanceNumber} breached` : `Grievance ${g.grievanceNumber} escalated to Level ${toLevel}`;
-    const body = isBreach
-      ? `Grievance "${g.subject}" breached after Level 3.`
-      : `Grievance "${g.subject}" escalated from Level ${fromLevel} to Level ${toLevel}. New deadline: ${newDeadline.toISOString()}`;
-    for (const uid of uniq) {
-      await tx.notification.create({ data: { userId: uid, grievanceId: g.id, type: isBreach ? "BREACHED" : "ESCALATED", channel: "IN_APP" as any, subject, body, status: "PENDING" as any, createdAt: now } });
-      await tx.notification.create({ data: { userId: uid, grievanceId: g.id, type: isBreach ? "BREACHED" : "ESCALATED", channel: "EMAIL" as any, subject, body, status: "PENDING" as any, createdAt: now } });
-    }
-
-    return true;
-  }).catch((e) => {
-    // unique violation means another process escalated - that's fine
-    if (String(e?.code) === "P2002") return false;
-    throw e;
-  });
 }
 
 export async function processAutoCloses() {
@@ -457,16 +734,51 @@ export async function processAutoCloses() {
   });
   let closed = 0;
   for (const g of due) {
-    const old = { status: GrievanceStatus.RESOLVED };
-    const updated = await prisma.grievance.updateMany({
-      where: { id: g.id, status: GrievanceStatus.RESOLVED },
-      data: { status: GrievanceStatus.CLOSED, closedAt: now, autoCloseAt: null },
+    const did = await prisma.$transaction(async (tx) => {
+      const updated = await tx.grievance.updateMany({
+        where: { id: g.id, status: GrievanceStatus.RESOLVED, autoCloseAt: { lte: now } },
+        data: { status: GrievanceStatus.CLOSED, closedAt: now, autoCloseAt: null },
+      });
+      if (updated.count === 0) return false;
+      await tx.auditLog.create({
+        data: {
+          grievanceId: g.id,
+          actorId: null,
+          action: "AUTO_CLOSED",
+          entityType: "Grievance",
+          entityId: g.id,
+          oldValue: JSON.stringify({ status: GrievanceStatus.RESOLVED }),
+          newValue: JSON.stringify({ status: GrievanceStatus.CLOSED }),
+          createdAt: now,
+        },
+      });
+      const userIds = [...new Set([g.currentAssigneeId, g.raisedById].filter(Boolean) as string[])];
+      const rows = userIds.flatMap((userId) => [
+        {
+          userId,
+          grievanceId: g.id,
+          type: "AUTO_CLOSED",
+          channel: NotificationChannel.IN_APP,
+          subject: `Grievance ${g.grievanceNumber}: AUTO_CLOSED`,
+          body: `Grievance "${g.subject}" was auto-closed after 10 working days with no reply.`,
+          status: NotificationStatus.PENDING,
+          createdAt: now,
+        },
+        {
+          userId,
+          grievanceId: g.id,
+          type: "AUTO_CLOSED",
+          channel: NotificationChannel.EMAIL,
+          subject: `Grievance ${g.grievanceNumber}: AUTO_CLOSED`,
+          body: `Grievance "${g.subject}" was auto-closed after 10 working days with no reply.`,
+          status: NotificationStatus.PENDING,
+          createdAt: now,
+        },
+      ]);
+      if (rows.length > 0) await tx.notification.createMany({ data: rows });
+      return true;
     });
-    if (updated.count > 0) {
-      await logAudit({ grievanceId: g.id, actorId: null, action: "AUTO_CLOSED", entityType: "Grievance", entityId: g.id, oldValue: old, newValue: { status: GrievanceStatus.CLOSED } });
-      await notifyStatusChange(g, "AUTO_CLOSED", `Grievance "${g.subject}" was auto-closed after 10 working days with no reply.`);
-      closed++;
-    }
+    if (did) closed++;
   }
   return { checked: due.length, closed };
 }

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireApiUser, apiError } from "@/lib/api";
 import { createGrievance } from "@/lib/grievance-service";
-import { Role, GrievanceCategory } from "@/generated/prisma/client";
+import { Role, GrievanceCategory, GrievanceStatus, Prisma } from "@/generated/prisma/client";
 
 export async function GET(req: NextRequest) {
   try {
@@ -11,15 +11,43 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get("status");
     const level = searchParams.get("level");
     const category = searchParams.get("category");
-    const where: any = {};
+    const mine = searchParams.get("mine") === "true";
+    const q = searchParams.get("q")?.trim();
+
+    const where: Prisma.GrievanceWhereInput = {};
     if (user.role === Role.CONTRACTOR) {
-      where.companyId = user.companyId;
-    } else if (user.role === Role.L1_OFFICER || user.role === Role.L2_OFFICER || user.role === Role.L3_OFFICER) {
-      where.currentAssigneeId = user.id;
-    } // admin sees all
-    if (status) where.status = status;
+      where.companyId = user.companyId ?? "__none__";
+    } else if (
+      user.role === Role.L1_OFFICER ||
+      user.role === Role.L2_OFFICER ||
+      user.role === Role.L3_OFFICER
+    ) {
+      if (mine) {
+        where.currentAssigneeId = user.id;
+      } else {
+        where.OR = [
+          { currentAssigneeId: user.id },
+          { assignedL1Id: user.id },
+          { assignedL2Id: user.id },
+          { assignedL3Id: user.id },
+        ];
+      }
+    }
+    if (status) where.status = status as GrievanceStatus;
     if (level) where.currentLevel = Number(level);
-    if (category) where.category = category;
+    if (category) where.category = category as GrievanceCategory;
+    if (q) {
+      where.AND = [
+        ...(Array.isArray(where.AND) ? where.AND : []),
+        {
+          OR: [
+            { grievanceNumber: { contains: q } },
+            { subject: { contains: q } },
+            { relatedReference: { contains: q } },
+          ],
+        },
+      ];
+    }
 
     const grievances = await prisma.grievance.findMany({
       where,
@@ -28,11 +56,10 @@ export async function GET(req: NextRequest) {
         package: { select: { name: true, code: true } },
         currentAssignee: { select: { name: true } },
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: { submittedAt: "desc" },
       take: 200,
     });
 
-    // contractors must never see internal notes/attachments - list doesn't include them anyway
     return NextResponse.json({ grievances });
   } catch (e) {
     return apiError(e);

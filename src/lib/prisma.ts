@@ -12,8 +12,13 @@ function createPrisma() {
     const abs = path.resolve(/* turbopackIgnore: true */ process.cwd(), dbUrl.slice("file:./".length));
     url = `file:${abs}`;
   }
-  const adapter = new PrismaBetterSqlite3({ url });
-  return new PrismaClient({ adapter });
+  const adapter = new PrismaBetterSqlite3({ url, timeout: 10000 });
+  const client = new PrismaClient({ adapter });
+  // Enable WAL mode once when not in memory so concurrent server instances coordinate cleanly
+  if (url !== ":memory:") {
+    void client.$queryRawUnsafe("PRAGMA journal_mode = WAL;").catch(() => {});
+  }
+  return client;
 }
 
 export const prisma = globalForPrisma.prisma ?? createPrisma();
